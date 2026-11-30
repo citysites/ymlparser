@@ -57,8 +57,8 @@ class YML
     /** @var bool */
     protected $exhausted = false;
 
-    /** @var bool */
-    protected $previousErrors = false;
+    /** @var \LibXMLError[] */
+    protected $xmlErrors = [];
 
     /** @var array */
     protected $containers = [];
@@ -75,17 +75,24 @@ class YML
     }
 
     /**
+     * @param bool $strictValidation false сохраняет XSD-ошибки как предупреждения
+     * @return void
+     */
+    public function setStrictValidation($strictValidation)
+    {
+        $this->strictValidation = (bool)$strictValidation;
+    }
+
+    /**
      * @param string $uri
      * @param string|bool $schema
-     * @param bool $strictValidation false сохраняет XSD-ошибки как предупреждения
      * @throws \Exception
      * @throws ValidationException
      */
-    public function parse($uri, $schema = true, $strictValidation = true)
+    public function parse($uri, $schema = true)
     {
         $this->uri = $uri;
         $this->schema = null;
-        $this->strictValidation = (bool)$strictValidation;
         if ($schema === true) {
             $this->schema = __DIR__ . DIRECTORY_SEPARATOR . '..' . DIRECTORY_SEPARATOR . 'yml.xsd';
         } elseif (is_string($schema)) {
@@ -273,24 +280,27 @@ class YML
      */
     protected function open()
     {
-        $this->previousErrors = libxml_use_internal_errors(true);
-        libxml_clear_errors();
+        $this->xmlErrors = [];
         $this->containers = ['yml_catalog' => 0, 'yml_catalog/shop' => 0, 'yml_catalog/shop/offers' => 0];
         $this->exhausted = false;
         $this->warnings = [];
         try {
-            if (!$this->XMLReader->open((string)$this->uri)) {
+            if (!$this->withXmlErrors(function () {
+                return $this->XMLReader->open((string)$this->uri);
+            })) {
                 throw new \RuntimeException('Cannot open YML document');
             }
-            if (!empty($this->schema) && !$this->XMLReader->setSchema($this->schema)) {
+            if (!empty($this->schema) && !$this->withXmlErrors(function () {
+                return $this->XMLReader->setSchema($this->schema);
+            })) {
                 throw new \RuntimeException('Cannot open YML schema');
             }
             $this->opened = true;
         } finally {
             if (!$this->opened) {
-                $this->XMLReader->close();
-                libxml_clear_errors();
-                libxml_use_internal_errors($this->previousErrors);
+                $this->withXmlErrors(function () {
+                    return $this->XMLReader->close();
+                });
             }
         }
     }
@@ -304,7 +314,10 @@ class YML
             // Штатный проход останавливается после shop/offers; проверяем остаток документа до EOF.
             while ($this->read()) {
             }
-            $errors = libxml_get_errors();
+            $valid = !$this->schema || $this->withXmlErrors(function () {
+                return $this->XMLReader->isValid();
+            });
+            $errors = $this->xmlErrors;
             if (
                 [1, 1, 1] !== array_values($this->containers)
                 || array_filter($errors, function ($error) {
@@ -313,7 +326,7 @@ class YML
             ) {
                 throw new \RuntimeException('Invalid or incomplete YML document');
             }
-            if ($this->schema && !$this->XMLReader->isValid() && $this->strictValidation) {
+            if (!$valid && $this->strictValidation) {
                 $message = 'Document does not match schema';
                 foreach ($errors as $error) {
                     if (LIBXML_ERR_ERROR === $error->level) {
@@ -323,17 +336,33 @@ class YML
                 }
                 throw new ValidationException('YML schema validation failed: ' . $message);
             }
-            if ([] !== $errors || ($this->schema && !$this->XMLReader->isValid())) {
+            if ([] !== $errors || !$valid) {
                 // Режим совместимости сохраняет прежние предупреждения потребителя.
                 $this->warnings[] = 'YML schema validation warning';
             }
         } finally {
             $this->pathArr = [];
             $this->path = '';
-            $this->XMLReader->close();
+            $this->withXmlErrors(function () {
+                return $this->XMLReader->close();
+            });
             $this->opened = false;
+        }
+    }
+
+    /** Глобальный режим libxml принадлежит вызывающему коду, в том числе между yield. */
+    protected function withXmlErrors(callable $operation)
+    {
+        $previous = libxml_use_internal_errors(true);
+        libxml_clear_errors();
+        try {
+            return $operation();
+        } finally {
+            foreach (libxml_get_errors() as $error) {
+                $this->xmlErrors[] = $error;
+            }
             libxml_clear_errors();
-            libxml_use_internal_errors($this->previousErrors);
+            libxml_use_internal_errors($previous);
         }
     }
 
@@ -348,7 +377,9 @@ class YML
         }
         $xml = $this->XMLReader;
 
-        if ($xml->read()) {
+        if ($this->withXmlErrors(function () use ($xml) {
+            return $xml->read();
+        })) {
             if (\XMLReader::ELEMENT === $xml->nodeType) {
                 $elementPath = implode('/', array_merge($this->pathArr, [$xml->name]));
                 if (isset($this->containers[$elementPath])) {
