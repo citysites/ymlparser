@@ -1,6 +1,7 @@
 <?php
 
 use LireinCore\YMLParser\YML;
+use LireinCore\YMLParser\ValidationException;
 
 spl_autoload_register(function ($class) {
     $prefix = 'LireinCore\\YMLParser\\';
@@ -16,15 +17,28 @@ function checkIntegrity($condition, $message)
     }
 }
 
-function rejectDocument(YML $parser, $file, $schema)
+function rejectDocument(YML $parser, $file, $schema, $strictValidation)
+{
+    try {
+        $parser->parse($file, $schema, $strictValidation);
+        iterator_to_array($parser->getOffers());
+    } catch (RuntimeException $error) {
+        checkIntegrity(!$error instanceof ValidationException, 'Structural error only rejected by XSD');
+        return;
+    }
+    throw new RuntimeException('Damaged document accepted');
+}
+
+function rejectSchema(YML $parser, $file, $schema)
 {
     try {
         $parser->parse($file, $schema);
         iterator_to_array($parser->getOffers());
-    } catch (RuntimeException $error) {
+    } catch (ValidationException $error) {
+        checkIntegrity(false !== strpos($error->getMessage(), 'Element'), 'Underlying XSD error missing');
         return;
     }
-    throw new RuntimeException('Damaged document accepted');
+    throw new RuntimeException('Invalid document passed strict XSD validation');
 }
 
 $prefix = '<yml_catalog date="2026-11-26 12:00"><shop><name>Test</name><company>Test</company>'
@@ -39,10 +53,15 @@ $file = tempnam(sys_get_temp_dir(), 'yml-integrity-');
 $previousErrors = libxml_use_internal_errors(true);
 $passed = 0;
 try {
-    foreach ([false, true, dirname(__DIR__) . '/yml-catalog-extended.xsd'] as $schema) {
+    $extended = dirname(__DIR__) . '/yml-catalog-extended.xsd';
+    foreach ([
+        [false, true], [true, true], [$extended, true],
+        [false, false], [true, false], [$extended, false],
+    ] as $settings) {
+        list($schema, $strictValidation) = $settings;
         $parser = new YML();
         file_put_contents($file, $valid);
-        $parser->parse($file, $schema);
+        $parser->parse($file, $schema, $strictValidation);
         $expected = iterator_to_array($parser->getOffers());
         checkIntegrity(1 === count($expected), 'Product count changed');
         checkIntegrity('001' === $expected[0]->getId(), 'String product ID changed');
@@ -51,9 +70,13 @@ try {
 
         foreach ([$prefix . $suffix, str_replace('<offers>', '<offers/>', $prefix) . '</shop></yml_catalog>'] as $empty) {
             file_put_contents($file, $empty);
-            $parser->parse($file, $schema);
-            checkIntegrity(0 === $parser->getShop()->getOffersCount(), 'Empty catalog counted products');
-            checkIntegrity([] === iterator_to_array($parser->getOffers()), 'Empty catalog did not return []');
+            if ($schema && $strictValidation) {
+                rejectSchema($parser, $file, $schema);
+            } else {
+                $parser->parse($file, $schema, $strictValidation);
+                checkIntegrity(0 === $parser->getShop()->getOffersCount(), 'Empty catalog counted products');
+                checkIntegrity([] === iterator_to_array($parser->getOffers()), 'Empty catalog did not return []');
+            }
             $passed++;
         }
 
@@ -61,44 +84,55 @@ try {
             str_replace('<offers>', '<auxiliary><offer id="aux"/></auxiliary><offers>', $valid),
             str_replace('<offers>', '<offers><wrapper><offer id="nested"/></wrapper>', $valid),
             str_replace('<offers>', '<offers><other:offer xmlns:other="urn:test" id="other"/>', $valid),
+            str_replace('</shop>', '</shop><extension><offers><offer id="outside"/></offers></extension>', $valid),
         ] as $auxiliary) {
             file_put_contents($file, $auxiliary);
-            $parser->parse($file, $schema);
-            $actual = iterator_to_array($parser->getOffers());
-            checkIntegrity(1 === count($actual), 'Auxiliary product was imported');
-            checkIntegrity('001' === $actual[0]->getId(), 'Actual product was skipped');
-            checkIntegrity(1 === $parser->getShop()->getOffersCount(), 'Auxiliary product affected count');
+            if ($schema && $strictValidation) {
+                rejectSchema($parser, $file, $schema);
+            } else {
+                $parser->parse($file, $schema, $strictValidation);
+                $actual = iterator_to_array($parser->getOffers());
+                checkIntegrity(1 === count($actual), 'Auxiliary product was imported');
+                checkIntegrity('001' === $actual[0]->getId(), 'Actual product was skipped');
+                checkIntegrity(1 === $parser->getShop()->getOffersCount(), 'Auxiliary product affected count');
+            }
             $passed++;
         }
 
         foreach ([
             '', '<wrong/>', '<yml_catalog><offers/></yml_catalog>',
             '<yml_catalog><shop/></yml_catalog>',
+            '<yml_catalog><shop/><extension><offers/></extension></yml_catalog>',
+            str_replace('<offers>', '</shop><extension><offers>', $prefix) . '</offers></extension></yml_catalog>',
             $prefix . $offer, $prefix . '<offer id="unfinished',
             $valid . '<!--' . str_repeat('padding', 2000) . '--><broken',
             $prefix . str_repeat($offer, 10000),
         ] as $damaged) {
             file_put_contents($file, $damaged);
-            rejectDocument($parser, $file, $schema);
+            rejectDocument($parser, $file, $schema, $strictValidation);
             checkIntegrity(true === libxml_use_internal_errors(), 'libxml mode was not restored');
             file_put_contents($file, $valid);
-            $parser->parse($file, $schema);
+            $parser->parse($file, $schema, $strictValidation);
             checkIntegrity(1 === count(iterator_to_array($parser->getOffers())), 'Parser cannot recover after failure');
             $passed++;
         }
 
         file_put_contents($file, str_replace('<name>Test</name>',
             '<name>Test</name><schema_extension>unknown</schema_extension>', $valid));
-        $parser->parse($file, $schema);
-        checkIntegrity(1 === count(iterator_to_array($parser->getOffers())), 'Schema warning blocked product');
-        checkIntegrity((false !== $schema) === ([] !== $parser->getWarnings()), 'Schema warning missing');
+        if ($schema && $strictValidation) {
+            rejectSchema($parser, $file, $schema);
+        } else {
+            $parser->parse($file, $schema, $strictValidation);
+            checkIntegrity(1 === count(iterator_to_array($parser->getOffers())), 'Schema warning blocked product');
+            checkIntegrity((false !== $schema) === ([] !== $parser->getWarnings()), 'Schema warning missing');
+        }
         $parser->parse($file, false);
         checkIntegrity(1 === count(iterator_to_array($parser->getOffers())), 'Disabling schema changed products');
         checkIntegrity([] === $parser->getWarnings(), 'Previous schema remained active');
         $passed++;
 
         file_put_contents($file, $valid);
-        $parser->parse($file, $schema);
+        $parser->parse($file, $schema, $strictValidation);
         file_put_contents($file, $prefix . '<offer id="broken');
         try {
             iterator_to_array($parser->getOffers());
@@ -108,7 +142,7 @@ try {
         }
 
         file_put_contents($file, $prefix . str_repeat($offer, 10000) . $suffix);
-        $parser->parse($file, $schema);
+        $parser->parse($file, $schema, $strictValidation);
         checkIntegrity(10000 === $parser->getShop()->getOffersCount(), 'Large catalog count changed');
         $count = 0;
         foreach ($parser->getOffers() as $product) {
@@ -116,6 +150,38 @@ try {
             $count++;
         }
         checkIntegrity(10000 === $count, 'Large catalog was not fully read');
+        $passed++;
+    }
+
+    $invalidStock = str_replace('available="true"', 'available="true" in_stock="unknown"', $valid);
+    file_put_contents($file, $invalidStock);
+    $parser->parse($file, $extended, false);
+    checkIntegrity(1 === count(iterator_to_array($parser->getOffers())), 'Compatibility mode blocked product');
+    checkIntegrity([] !== $parser->getWarnings(), 'Compatibility mode lost XSD warning');
+    $passed++;
+    try {
+        $parser->parse($file, $extended);
+        throw new LogicException('Compatibility mode leaked into the next parse');
+    } catch (ValidationException $error) {
+        checkIntegrity(false !== strpos($error->getMessage(), 'in_stock'), 'XSD attribute name missing');
+        checkIntegrity(false !== strpos($error->getMessage(), 'unknown'), 'XSD invalid value missing');
+        checkIntegrity(false !== strpos($error->getMessage(), 'boolean'), 'XSD expected type missing');
+        checkIntegrity(true === libxml_use_internal_errors(), 'libxml mode not restored after XSD error');
+        $passed++;
+    }
+    $parser->parse($file, false);
+    checkIntegrity(1 === count(iterator_to_array($parser->getOffers())), 'Disabled XSD rejected attribute');
+    checkIntegrity([] === $parser->getWarnings(), 'Disabled XSD produced warnings');
+    $passed++;
+
+    file_put_contents($file, $valid);
+    $parser->parse($file, $extended);
+    file_put_contents($file, $invalidStock);
+    try {
+        iterator_to_array($parser->getOffers());
+        throw new LogicException('Second pass skipped XSD validation');
+    } catch (ValidationException $error) {
+        checkIntegrity(false !== strpos($error->getMessage(), 'in_stock'), 'Second pass lost XSD details');
         $passed++;
     }
 

@@ -28,6 +28,9 @@ class YML
      */
     protected $schema;
 
+    /** @var bool */
+    protected $strictValidation = true;
+
     /**
      * @var array
      */
@@ -74,12 +77,15 @@ class YML
     /**
      * @param string $uri
      * @param string|bool $schema
+     * @param bool $strictValidation false сохраняет XSD-ошибки как предупреждения
      * @throws \Exception
+     * @throws ValidationException
      */
-    public function parse($uri, $schema = true)
+    public function parse($uri, $schema = true, $strictValidation = true)
     {
         $this->uri = $uri;
         $this->schema = null;
+        $this->strictValidation = (bool)$strictValidation;
         if ($schema === true) {
             $this->schema = __DIR__ . DIRECTORY_SEPARATOR . '..' . DIRECTORY_SEPARATOR . 'yml.xsd';
         } elseif (is_string($schema)) {
@@ -269,7 +275,7 @@ class YML
     {
         $this->previousErrors = libxml_use_internal_errors(true);
         libxml_clear_errors();
-        $this->containers = ['yml_catalog' => 0, 'shop' => 0, 'offers' => 0];
+        $this->containers = ['yml_catalog' => 0, 'yml_catalog/shop' => 0, 'yml_catalog/shop/offers' => 0];
         $this->exhausted = false;
         $this->warnings = [];
         try {
@@ -307,8 +313,18 @@ class YML
             ) {
                 throw new \RuntimeException('Invalid or incomplete YML document');
             }
+            if ($this->schema && !$this->XMLReader->isValid() && $this->strictValidation) {
+                $message = 'Document does not match schema';
+                foreach ($errors as $error) {
+                    if (LIBXML_ERR_ERROR === $error->level) {
+                        $message = trim($error->message) . ' (line ' . $error->line . ')';
+                        break;
+                    }
+                }
+                throw new ValidationException('YML schema validation failed: ' . $message);
+            }
             if ([] !== $errors || ($this->schema && !$this->XMLReader->isValid())) {
-                // Семантические ошибки схемы не превращаются в запрет чтения целого файла.
+                // Режим совместимости сохраняет прежние предупреждения потребителя.
                 $this->warnings[] = 'YML schema validation warning';
             }
         } finally {
@@ -333,19 +349,18 @@ class YML
         $xml = $this->XMLReader;
 
         if ($xml->read()) {
+            if (\XMLReader::ELEMENT === $xml->nodeType) {
+                $elementPath = implode('/', array_merge($this->pathArr, [$xml->name]));
+                if (isset($this->containers[$elementPath])) {
+                    $this->containers[$elementPath]++;
+                }
+            }
             if ($xml->nodeType === \XMLReader::ELEMENT && !$xml->isEmptyElement) {
                 $this->pathArr[] = $xml->name;
                 $this->path = implode('/', $this->pathArr);
             } elseif ($xml->nodeType === \XMLReader::END_ELEMENT) {
                 array_pop($this->pathArr);
                 $this->path = implode('/', $this->pathArr);
-            }
-            if (\XMLReader::ELEMENT === $xml->nodeType) {
-                $names = ['yml_catalog', 'shop', 'offers'];
-                $expected = isset($names[$xml->depth]) ? $names[$xml->depth] : null;
-                if ($expected === $xml->name) {
-                    $this->containers[$expected]++;
-                }
             }
             return true;
         }
