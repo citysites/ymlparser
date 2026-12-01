@@ -1,6 +1,7 @@
 <?php
 
 use LireinCore\YMLParser\YML;
+use LireinCore\YMLParser\ValidationException;
 
 spl_autoload_register(function ($class) {
     $prefix = 'LireinCore\\YMLParser\\';
@@ -35,13 +36,20 @@ try {
                 libxml_clear_errors();
                 libxml_use_internal_errors($callerMode);
                 file_put_contents($file, $valid);
+                if ($callerMode) {
+                    checkLibxmlIsolation(false === simplexml_load_string('<before-parse>'), 'Foreign XML should fail');
+                }
+                $beforeParse = libxml_get_errors();
                 $parser = new YML();
                 $parser->parse($file, $schema);
+                checkLibxmlIsolation($beforeParse == libxml_get_errors(), 'Parser cleared caller errors before parse');
                 $generator = $parser->getOffers();
                 $count = 0;
                 $expectedMode = $callerMode;
+                $expectedErrors = $beforeParse;
                 foreach ($generator as $product) {
                     checkLibxmlIsolation($expectedMode === libxml_use_internal_errors(), 'Caller mode changed at yield');
+                    checkLibxmlIsolation($expectedErrors == libxml_get_errors(), 'Reader changed caller errors before yield');
                     $count++;
                     if ('early stop' === $case) {
                         break;
@@ -66,10 +74,12 @@ try {
                             libxml_clear_errors();
                         }
                     }
+                    $expectedErrors = libxml_get_errors();
                 }
                 unset($generator);
                 checkLibxmlIsolation(('early stop' === $case ? 1 : 2) === $count, 'Valid YML lost products');
                 checkLibxmlIsolation($expectedMode === libxml_use_internal_errors(), 'Caller mode changed on close');
+                checkLibxmlIsolation($expectedErrors == libxml_get_errors(), 'Closing reader changed caller errors');
                 checkLibxmlIsolation([] === $parser->getWarnings(), 'Foreign errors became YML warnings');
                 $passed++;
             }
@@ -103,6 +113,47 @@ try {
                 checkLibxmlIsolation($callerMode === libxml_use_internal_errors(), 'Failure changed caller mode');
                 $passed++;
             }
+        }
+    }
+
+    foreach (['parse', 'getOffers'] as $phase) {
+        foreach (['broken XML', 'XSD violation'] as $failure) {
+            libxml_clear_errors();
+            libxml_use_internal_errors(true);
+            checkLibxmlIsolation(false === simplexml_load_string('<unrelated><child></unrelated>'), 'Foreign XML should fail');
+            $pending = libxml_get_errors();
+            $parser = new YML();
+            $schema = dirname(__DIR__) . '/yml-catalog-extended.xsd';
+            if ('getOffers' === $phase) {
+                file_put_contents($file, $valid);
+                $parser->parse($file, $schema);
+            }
+            $damaged = 'broken XML' === $failure
+                ? $valid . '<broken'
+                : str_replace('<offer id=', '<offer in_stock="unknown" id=', $valid);
+            file_put_contents($file, $damaged);
+            try {
+                if ('parse' === $phase) {
+                    $parser->parse($file, $schema);
+                } else {
+                    iterator_to_array($parser->getOffers());
+                }
+                throw new LogicException('Reader accepted ' . $failure);
+            } catch (RuntimeException $error) {
+                if ('broken XML' === $failure) {
+                    checkLibxmlIsolation(!$error instanceof ValidationException, 'Structural failure became an XSD failure');
+                    checkLibxmlIsolation(false !== strpos($error->getMessage(), 'incomplete'), 'Structural diagnostic missing');
+                } else {
+                    checkLibxmlIsolation($error instanceof ValidationException, 'Foreign XML was treated as a catalog error');
+                    checkLibxmlIsolation(false !== strpos($error->getMessage(), 'in_stock'), 'Underlying XSD error missing');
+                }
+            }
+            checkLibxmlIsolation($pending == array_slice(libxml_get_errors(), 0, count($pending)), 'Reader lost caller errors on failure');
+            file_put_contents($file, $valid);
+            $parser->parse($file, $schema);
+            checkLibxmlIsolation(2 === count(iterator_to_array($parser->getOffers())), 'Pending errors blocked parser reuse');
+            checkLibxmlIsolation([] === $parser->getWarnings(), 'Pending parser errors became new warnings');
+            $passed++;
         }
     }
     echo $passed . " libxml isolation scenarios passed\n";

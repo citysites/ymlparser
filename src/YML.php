@@ -29,7 +29,7 @@ class YML
     protected $schema;
 
     /** @var bool */
-    protected $strictValidation = true;
+    private $strictValidation = true;
 
     /**
      * @var array
@@ -52,19 +52,19 @@ class YML
     protected $shop;
 
     /** @var bool */
-    protected $opened = false;
+    private $opened = false;
 
     /** @var bool */
-    protected $exhausted = false;
+    private $exhausted = false;
 
     /** @var \LibXMLError[] */
-    protected $xmlErrors = [];
+    private $xmlErrors = [];
 
     /** @var array */
-    protected $containers = [];
+    private $containers = [];
 
     /** @var string[] */
-    protected $warnings = [];
+    private $warnings = [];
 
     /**
      * YML constructor.
@@ -351,18 +351,24 @@ class YML
     }
 
     /** Глобальный режим libxml принадлежит вызывающему коду, в том числе между yield. */
-    protected function withXmlErrors(callable $operation)
+    private function withXmlErrors(callable $operation)
     {
         $previous = libxml_use_internal_errors(true);
-        libxml_clear_errors();
+        $existingCount = $previous ? count(libxml_get_errors()) : 0;
         try {
             return $operation();
         } finally {
-            foreach (libxml_get_errors() as $error) {
+            $newErrors = array_slice(libxml_get_errors(), $existingCount);
+            foreach ($newErrors as $error) {
                 $this->xmlErrors[] = $error;
             }
-            libxml_clear_errors();
-            libxml_use_internal_errors($previous);
+            // PHP cannot remove a suffix from the libxml buffer. Keep pending caller errors intact.
+            if (0 === $existingCount && [] !== $newErrors) {
+                libxml_clear_errors();
+            }
+            if (!$previous) {
+                libxml_use_internal_errors(false);
+            }
         }
     }
 

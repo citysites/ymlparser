@@ -14,6 +14,25 @@ class ExistingYmlSubclass extends YML
 {
     public $calls = 0;
 
+    // This subclass owns names that did not exist in the original parser.
+    private $opened = 'subclass opened state';
+    private $exhausted = 'subclass exhausted state';
+    private $xmlErrors = 'subclass errors';
+    private $containers = 'subclass containers';
+    private $warnings = 'subclass warnings';
+    private $strictValidation = 'subclass validation';
+
+    private function withXmlErrors()
+    {
+        return $this->xmlErrors;
+    }
+
+    public function subclassState()
+    {
+        return [$this->opened, $this->exhausted, $this->withXmlErrors(), $this->containers,
+            $this->warnings, $this->strictValidation];
+    }
+
     public function parse($uri, $schema = true)
     {
         $this->calls++;
@@ -30,6 +49,7 @@ $xml = '<yml_catalog date="2026-11-30 12:00"><shop><name>Test</name><company>Tes
 try {
     file_put_contents($file, $xml);
     $parser = new ExistingYmlSubclass();
+    $initialState = $parser->subclassState();
     foreach ([false, true, dirname(__DIR__) . '/yml-catalog-extended.xsd'] as $schema) {
         $parser->parse($file, $schema);
         if (1 !== count(iterator_to_array($parser->getOffers()))) {
@@ -55,6 +75,9 @@ try {
         $parser->parse($file);
         throw new LogicException('Cannot restore strict validation on subclass');
     } catch (ValidationException $error) {
+    }
+    if ($initialState !== $parser->subclassState()) {
+        throw new RuntimeException('Parent parser changed the subclass state');
     }
     echo "6 subclass scenarios passed\n";
 } finally {
